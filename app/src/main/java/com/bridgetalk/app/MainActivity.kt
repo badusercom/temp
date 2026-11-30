@@ -1,6 +1,7 @@
 package com.bridgetalk.app
 
 import android.Manifest
+import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -14,7 +15,9 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -25,17 +28,65 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import org.json.JSONArray
+import org.json.JSONObject
 
 data class LanguageChoice(val code: String, val name: String, val nativeName: String)
 
 val PARTNER_LANGUAGES = listOf(
-    LanguageChoice("de", "German", "Deutsch"),
-    LanguageChoice("sl", "Slovenian", "Slovenščina"),
-    LanguageChoice("hu", "Hungarian", "Magyar"),
-    LanguageChoice("cs", "Czech", "Čeština"),
-    LanguageChoice("sk", "Slovak", "Slovenčina"),
-    LanguageChoice("en", "English", "English")
+    LanguageChoice("de", "Немецкий", "Deutsch"),
+    LanguageChoice("sl", "Словенский", "Slovenščina"),
+    LanguageChoice("hu", "Венгерский", "Magyar"),
+    LanguageChoice("cs", "Чешский", "Čeština"),
+    LanguageChoice("sk", "Словацкий", "Slovenčina"),
+    LanguageChoice("en", "Английский", "English")
 )
+
+private const val PREFS_NAME = "bridgetalk_prefs"
+private const val KEY_LANG = "partner_lang"
+private const val KEY_SAVE_HISTORY = "save_history"
+private const val KEY_HISTORY_JSON = "transcript_history"
+private const val KEY_SERVER_URL = "server_url"
+
+private fun saveHistoryToPrefs(context: Context, list: List<TranscriptLine>) {
+    val arr = JSONArray()
+    list.takeLast(100).forEach { line ->
+        arr.put(
+            JSONObject()
+                .put("id", line.id)
+                .put("channel", line.channel)
+                .put("original", line.original)
+                .put("translated", line.translated)
+        )
+    }
+    context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        .edit()
+        .putString(KEY_HISTORY_JSON, arr.toString())
+        .apply()
+}
+
+private fun loadHistoryFromPrefs(context: Context): List<TranscriptLine> {
+    val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        .getString(KEY_HISTORY_JSON, null) ?: return emptyList()
+    return try {
+        val arr = JSONArray(raw)
+        buildList {
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                add(
+                    TranscriptLine(
+                        id = obj.optString("id", "item_$i"),
+                        channel = obj.optString("channel", "partner_to_ru"),
+                        original = obj.optString("original", ""),
+                        translated = obj.optString("translated", "")
+                    )
+                )
+            }
+        }
+    } catch (_: Exception) {
+        emptyList()
+    }
+}
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -49,13 +100,32 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun BridgeTalkScreen() {
     val context = LocalContext.current
-    var selectedLang by remember { mutableStateOf(PARTNER_LANGUAGES.first()) }
+    val prefs = remember { context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }
+
+    var selectedLang by remember {
+        val savedCode = prefs.getString(KEY_LANG, "de")
+        mutableStateOf(PARTNER_LANGUAGES.firstOrNull { it.code == savedCode } ?: PARTNER_LANGUAGES.first())
+    }
+    var saveHistory by remember {
+        mutableStateOf(prefs.getBoolean(KEY_SAVE_HISTORY, true))
+    }
+    var serverUrl by remember {
+        mutableStateOf(prefs.getString(KEY_SERVER_URL, BuildConfig.WS_TRANSLATE_URL) ?: BuildConfig.WS_TRANSLATE_URL)
+    }
     var showSettings by remember { mutableStateOf(false) }
     var isRunning by remember { mutableStateOf(false) }
-    var statusToRu by remember { mutableStateOf("Standby") }
-    var statusToPartner by remember { mutableStateOf("Standby") }
+    var statusToRu by remember { mutableStateOf("Ожидание") }
+    var statusToPartner by remember { mutableStateOf("Ожидание") }
     var errorMsg by remember { mutableStateOf<String?>(null) }
-    val transcript = remember { mutableStateListOf<TranscriptLine>() }
+    var clearedFeedback by remember { mutableStateOf(false) }
+
+    val transcript = remember {
+        mutableStateListOf<TranscriptLine>().apply {
+            addAll(loadHistoryFromPrefs(context))
+        }
+    }
+
+    val saveHistoryState by rememberUpdatedState(saveHistory)
 
     val bridge = remember {
         AudioBridgeManager(
@@ -64,10 +134,13 @@ fun BridgeTalkScreen() {
                 if (ch == "partner_to_ru") statusToRu = st else statusToPartner = st
             },
             onTranscript = { line ->
+                if (!saveHistoryState) return@AudioBridgeManager
                 val idx = transcript.indexOfFirst { it.id == line.id }
                 if (idx >= 0) transcript[idx] = line else transcript.add(line)
+                saveHistoryToPrefs(context, transcript)
             },
-            onError = { err -> errorMsg = err }
+            onError = { err -> errorMsg = err },
+            onRunningChange = { running -> isRunning = running }
         )
     }
 
@@ -75,14 +148,24 @@ fun BridgeTalkScreen() {
         onDispose { bridge.release() }
     }
 
+    fun toggleSaveHistory(enabled: Boolean) {
+        saveHistory = enabled
+        prefs.edit().putBoolean(KEY_SAVE_HISTORY, enabled).apply()
+    }
+
+    fun clearHistory() {
+        transcript.clear()
+        prefs.edit().remove(KEY_HISTORY_JSON).apply()
+        clearedFeedback = true
+    }
+
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { granted ->
         if (granted[Manifest.permission.RECORD_AUDIO] == true) {
-            bridge.start(selectedLang.code)
-            isRunning = true
+            bridge.start(selectedLang.code, serverUrl)
         } else {
-            errorMsg = "Microphone permission is required."
+            errorMsg = "Для работы переводчика требуется разрешение на микрофон."
         }
     }
 
@@ -95,8 +178,7 @@ fun BridgeTalkScreen() {
             ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED
         }
         if (missing.isEmpty()) {
-            bridge.start(selectedLang.code)
-            isRunning = true
+            bridge.start(selectedLang.code, serverUrl)
         } else {
             permissionLauncher.launch(missing.toTypedArray())
         }
@@ -112,23 +194,31 @@ fun BridgeTalkScreen() {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .statusBarsPadding()
                     .padding(horizontal = 16.dp, vertical = 14.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text("BridgeTalk", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
-                OutlinedButton(onClick = { showSettings = true }) {
-                    Text("Settings", color = Color.White)
+                OutlinedButton(onClick = {
+                    clearedFeedback = false
+                    showSettings = true
+                }) {
+                    Text("Настройки", color = Color.White)
                 }
             }
         },
         bottomBar = {
-            Box(modifier = Modifier.fillMaxWidth().padding(16.dp)) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(16.dp)
+            ) {
                 Button(
                     onClick = {
                         if (isRunning) {
                             bridge.stop()
-                            isRunning = false
                         } else {
                             errorMsg = null
                             startWithPermissions()
@@ -141,7 +231,7 @@ fun BridgeTalkScreen() {
                     shape = RoundedCornerShape(14.dp)
                 ) {
                     Text(
-                        if (isRunning) "Stop Live Interpreter" else "Start Live Interpreter",
+                        if (isRunning) "Остановить переводчик" else "Запустить переводчик",
                         color = Color.White,
                         fontWeight = FontWeight.SemiBold
                     )
@@ -157,7 +247,15 @@ fun BridgeTalkScreen() {
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             if (errorMsg != null) {
-                Text(errorMsg!!, color = Color(0xFFFCA5A5), fontSize = 13.sp)
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Color(0x26EF4444), RoundedCornerShape(12.dp))
+                        .border(1.dp, Color(0x55EF4444), RoundedCornerShape(12.dp))
+                        .padding(12.dp)
+                ) {
+                    Text(errorMsg!!, color = Color(0xFFFCA5A5), fontSize = 13.sp)
+                }
             }
 
             Column(
@@ -167,8 +265,12 @@ fun BridgeTalkScreen() {
                     .border(1.dp, border, RoundedCornerShape(16.dp))
                     .padding(16.dp)
             ) {
-                Text("To Headphones · Russian", color = Color.White, fontWeight = FontWeight.SemiBold)
-                Text("Phone Mic (${selectedLang.nativeName}) -> Headphones · $statusToRu", color = Color(0xFF94A3B8), fontSize = 12.sp)
+                Text("В наушники · Русский", color = Color.White, fontWeight = FontWeight.SemiBold)
+                Text(
+                    "Микрофон телефона (${selectedLang.nativeName}) → Наушники · $statusToRu",
+                    color = Color(0xFF94A3B8),
+                    fontSize = 12.sp
+                )
             }
 
             Column(
@@ -178,31 +280,94 @@ fun BridgeTalkScreen() {
                     .border(1.dp, border, RoundedCornerShape(16.dp))
                     .padding(16.dp)
             ) {
-                Text("To Phone Speaker · ${selectedLang.name}", color = Color.White, fontWeight = FontWeight.SemiBold)
-                Text("Headset Mic (Русский) -> Phone Speaker · $statusToPartner", color = Color(0xFF94A3B8), fontSize = 12.sp)
+                Text("На динамик · ${selectedLang.name}", color = Color.White, fontWeight = FontWeight.SemiBold)
+                Text(
+                    "Микрофон гарнитуры (Русский) → Динамик телефона · $statusToPartner",
+                    color = Color(0xFF94A3B8),
+                    fontSize = 12.sp
+                )
             }
 
-            LazyColumn(
+            Column(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
                     .background(cardBg, RoundedCornerShape(16.dp))
                     .border(1.dp, border, RoundedCornerShape(16.dp))
-                    .padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                items(transcript, key = { it.id }) { item ->
-                    Column {
-                        Text(
-                            if (item.channel == "partner_to_ru") "To Headphones (Russian)" else "To Speaker (${selectedLang.name})",
-                            color = Color(0xFF94A3B8),
-                            fontSize = 11.sp
-                        )
-                        if (item.translated.isNotBlank()) {
-                            Text(item.translated, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("История разговора", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TextButton(
+                            onClick = { toggleSaveHistory(!saveHistory) },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                if (saveHistory) "Сохранять: вкл." else "Сохранять: выкл.",
+                                color = if (saveHistory) Color(0xFF60A5FA) else Color(0xFF94A3B8),
+                                fontSize = 12.sp
+                            )
                         }
-                        if (item.original.isNotBlank()) {
-                            Text(item.original, color = Color(0xFF64748B), fontSize = 13.sp)
+                        TextButton(
+                            onClick = { clearHistory() },
+                            enabled = transcript.isNotEmpty(),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                "Очистить",
+                                color = if (transcript.isNotEmpty()) Color(0xFFFCA5A5) else Color(0xFF475569),
+                                fontSize = 12.sp
+                            )
+                        }
+                    }
+                }
+
+                HorizontalDivider(color = border)
+
+                if (transcript.isEmpty()) {
+                    Box(
+                        modifier = Modifier.fillMaxSize().padding(20.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            if (saveHistory) {
+                                "Нажмите «Запустить переводчик», чтобы начать диалог"
+                            } else {
+                                "Сохранение истории отключено в настройках"
+                            },
+                            color = Color(0xFF94A3B8),
+                            fontSize = 13.sp
+                        )
+                    }
+                } else {
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize().padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        items(transcript, key = { it.id }) { item ->
+                            Column {
+                                Text(
+                                    if (item.channel == "partner_to_ru") {
+                                        "В наушники (Русский)"
+                                    } else {
+                                        "На динамик (${selectedLang.name})"
+                                    },
+                                    color = Color(0xFF94A3B8),
+                                    fontSize = 11.sp
+                                )
+                                if (item.translated.isNotBlank()) {
+                                    Text(item.translated, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                                }
+                                if (item.original.isNotBlank()) {
+                                    Text(item.original, color = Color(0xFF64748B), fontSize = 13.sp)
+                                }
+                            }
                         }
                     }
                 }
@@ -211,13 +376,46 @@ fun BridgeTalkScreen() {
     }
 
     if (showSettings) {
+        var urlDraft by remember(showSettings) { mutableStateOf(serverUrl) }
         AlertDialog(
             onDismissRequest = { showSettings = false },
             containerColor = cardBg,
-            title = { Text("Settings", color = Color.White) },
+            title = { Text("Настройки", color = Color.White) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Conversation Language (paired with Russian)", color = Color(0xFF94A3B8), fontSize = 12.sp)
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Text("История разговора", color = Color(0xFF94A3B8), fontSize = 12.sp)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(Color(0xFF1B222E), RoundedCornerShape(10.dp))
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Сохранять историю", color = Color.White, fontSize = 14.sp)
+                        Switch(
+                            checked = saveHistory,
+                            onCheckedChange = { toggleSaveHistory(it) }
+                        )
+                    }
+
+                    OutlinedButton(
+                        onClick = { clearHistory() },
+                        enabled = transcript.isNotEmpty(),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            if (clearedFeedback) "История очищена" else "Очистить историю (${transcript.size})",
+                            color = if (clearedFeedback) Color(0xFF34D399) else if (transcript.isNotEmpty()) Color(0xFFFCA5A5) else Color(0xFF64748B)
+                        )
+                    }
+
+                    HorizontalDivider(color = border)
+
+                    Text("Язык собеседника (в паре с русским)", color = Color(0xFF94A3B8), fontSize = 12.sp)
                     PARTNER_LANGUAGES.forEach { lang ->
                         val active = lang.code == selectedLang.code
                         Row(
@@ -229,6 +427,7 @@ fun BridgeTalkScreen() {
                                 )
                                 .clickable {
                                     selectedLang = lang
+                                    prefs.edit().putString(KEY_LANG, lang.code).apply()
                                     bridge.switchPartnerLanguage(lang.code)
                                     showSettings = false
                                 }
@@ -236,14 +435,41 @@ fun BridgeTalkScreen() {
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Text("${lang.name} (${lang.nativeName})", color = Color.White)
-                            if (active) Text("Selected", color = Color(0xFF60A5FA), fontSize = 12.sp)
+                            if (active) Text("Выбран", color = Color(0xFF60A5FA), fontSize = 12.sp)
                         }
+                    }
+
+                    HorizontalDivider(color = border)
+
+                    Text("Адрес сервера (публичный URL)", color = Color(0xFF94A3B8), fontSize = 12.sp)
+                    OutlinedTextField(
+                        value = urlDraft,
+                        onValueChange = { urlDraft = it },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedTextColor = Color.White,
+                            unfocusedTextColor = Color.White,
+                            focusedBorderColor = Color(0xFF3B82F6),
+                            unfocusedBorderColor = Color(0xFF334155)
+                        )
+                    )
+                    Button(
+                        onClick = {
+                            val normalized = normalizeWsUrl(urlDraft)
+                            serverUrl = normalized
+                            urlDraft = normalized
+                            prefs.edit().putString(KEY_SERVER_URL, normalized).apply()
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Сохранить адрес сервера")
                     }
                 }
             },
             confirmButton = {
                 TextButton(onClick = { showSettings = false }) {
-                    Text("Close", color = Color(0xFF94A3B8))
+                    Text("Закрыть", color = Color(0xFF94A3B8))
                 }
             }
         )

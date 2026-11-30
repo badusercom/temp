@@ -10,12 +10,15 @@ import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.util.Base64
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
@@ -24,6 +27,7 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONObject
+import java.util.concurrent.TimeUnit
 
 data class TranscriptLine(
     val id: String,
@@ -32,31 +36,147 @@ data class TranscriptLine(
     val translated: String
 )
 
+fun normalizeWsUrl(rawInput: String): String {
+    val trimmed = rawInput.trim()
+    if (trimmed.isEmpty()) return BuildConfig.WS_TRANSLATE_URL
+    return try {
+        val withScheme = if (
+            trimmed.startsWith("http://") ||
+            trimmed.startsWith("https://") ||
+            trimmed.startsWith("ws://") ||
+            trimmed.startsWith("wss://")
+        ) {
+            trimmed
+        } else {
+            "https://$trimmed"
+        }
+        val uri = java.net.URI(withScheme)
+        val wsScheme = if (uri.scheme == "http" || uri.scheme == "ws") "ws" else "wss"
+        val hostPart = uri.rawAuthority ?: return BuildConfig.WS_TRANSLATE_URL
+        "$wsScheme://$hostPart/ws/translate"
+    } catch (_: Exception) {
+        BuildConfig.WS_TRANSLATE_URL
+    }
+}
+
+private fun wsUrlToHealthHttpUrl(wsUrl: String): String {
+    return try {
+        val uri = java.net.URI(wsUrl)
+        val httpScheme = if (uri.scheme == "ws" || uri.scheme == "http") "http" else "https"
+        "$httpScheme://${uri.rawAuthority}/api/health"
+    } catch (_: Exception) {
+        ""
+    }
+}
+
 class AudioBridgeManager(
-    private val context: Context,
+    context: Context,
     private val onStatus: (String, String) -> Unit,
     private val onTranscript: (TranscriptLine) -> Unit,
-    private val onError: (String) -> Unit
+    private val onError: (String) -> Unit,
+    private val onRunningChange: (Boolean) -> Unit
 ) {
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val client = OkHttpClient()
+    private val client = OkHttpClient.Builder()
+        .pingInterval(20, TimeUnit.SECONDS)
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(0, TimeUnit.MILLISECONDS)
+        .build()
+    private val healthClient = OkHttpClient.Builder()
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(8, TimeUnit.SECONDS)
+        .build()
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
 
+    private var preflightJob: Job? = null
     private var partnerToRuJob: Job? = null
     private var ruToPartnerJob: Job? = null
     private var wsPartnerToRu: WebSocket? = null
     private var wsRuToPartner: WebSocket? = null
+    @Volatile
+    private var currentWsUrl: String = BuildConfig.WS_TRANSLATE_URL
+    @Volatile
     private var running = false
 
-    fun start(partnerLanguageCode: String) {
+    private fun postStatus(channel: String, status: String) {
+        mainHandler.post { onStatus(channel, status) }
+    }
+
+    private fun postTranscript(line: TranscriptLine) {
+        mainHandler.post { onTranscript(line) }
+    }
+
+    private fun postError(message: String) {
+        mainHandler.post { onError(message) }
+    }
+
+    private fun postRunning(isRunning: Boolean) {
+        mainHandler.post { onRunningChange(isRunning) }
+    }
+
+    fun start(partnerLanguageCode: String, serverUrl: String) {
         if (running) return
         running = true
+        currentWsUrl = normalizeWsUrl(serverUrl)
+        postRunning(true)
+        postStatus("partner_to_ru", "Подключение")
+        postStatus("ru_to_partner", "Подключение")
 
-        audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
-        @Suppress("DEPRECATION")
-        audioManager.startBluetoothSco()
-        @Suppress("DEPRECATION")
-        audioManager.isBluetoothScoOn = true
+        preflightJob?.cancel()
+        preflightJob = scope.launch {
+            val healthError = checkServerHealth(currentWsUrl)
+            if (healthError != null) {
+                stop()
+                postError(healthError)
+                return@launch
+            }
+            if (!running) return@launch
+            startAudioChannels(partnerLanguageCode)
+        }
+    }
+
+    private fun checkServerHealth(wsUrl: String): String? {
+        val healthUrl = wsUrlToHealthHttpUrl(wsUrl)
+        if (healthUrl.isEmpty()) {
+            return "Некорректный адрес сервера. Проверьте URL в разделе «Настройки»."
+        }
+        return try {
+            val req = Request.Builder().url(healthUrl).get().build()
+            healthClient.newCall(req).execute().use { resp ->
+                when (resp.code) {
+                    in 300..399, 401, 403 -> {
+                        "Сервер требует авторизацию Google (код ${resp.code}). Опубликуйте приложение в AI Studio (Share / Deploy) и укажите публичный URL в Настройках, либо откройте веб-версию в Chrome."
+                    }
+                    200 -> {
+                        val bodyStr = resp.body?.string().orEmpty()
+                        val json = JSONObject(bodyStr)
+                        if (!json.optBoolean("apiKeyConfigured", false)) {
+                            "На сервере не настроен ключ GEMINI_API_KEY."
+                        } else {
+                            null
+                        }
+                    }
+                    else -> "Сервер вернул ошибку HTTP ${resp.code}."
+                }
+            }
+        } catch (e: Exception) {
+            "Не удалось подключиться к серверу: ${e.localizedMessage ?: "проверьте интернет"}"
+        }
+    }
+
+    private fun startAudioChannels(partnerLanguageCode: String) {
+        try {
+            audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+            @Suppress("DEPRECATION")
+            audioManager.startBluetoothSco()
+            @Suppress("DEPRECATION")
+            audioManager.isBluetoothScoOn = true
+        } catch (_: Exception) {
+            // Continue with default routing if SCO is unavailable
+        }
 
         val inputDevices = audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS)
         val outputDevices = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
@@ -133,7 +253,8 @@ class AudioBridgeManager(
                 24000,
                 AudioFormat.CHANNEL_OUT_MONO,
                 AudioFormat.ENCODING_PCM_16BIT
-            )
+            ).coerceAtLeast(4096)
+
             val audioTrack = AudioTrack.Builder()
                 .setAudioAttributes(
                     AudioAttributes.Builder()
@@ -157,11 +278,24 @@ class AudioBridgeManager(
             }
             audioTrack.play()
 
+            val playbackQueue = Channel<ByteArray>(Channel.UNLIMITED)
+            val playbackJob = launch {
+                for (pcm in playbackQueue) {
+                    if (!isActive || !running) break
+                    try {
+                        audioTrack.write(pcm, 0, pcm.size)
+                    } catch (_: Exception) {
+                        break
+                    }
+                }
+            }
+
             val inMinBuf = AudioRecord.getMinBufferSize(
                 16000,
                 AudioFormat.CHANNEL_IN_MONO,
                 AudioFormat.ENCODING_PCM_16BIT
-            )
+            ).coerceAtLeast(4096)
+
             val audioRecord = AudioRecord.Builder()
                 .setAudioSource(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
                 .setAudioFormat(
@@ -182,7 +316,7 @@ class AudioBridgeManager(
             var currentOut = ""
             var turnId = "${channel}_${System.currentTimeMillis()}"
 
-            val request = Request.Builder().url(BuildConfig.WS_TRANSLATE_URL).build()
+            val request = Request.Builder().url(currentWsUrl).build()
             val ws = client.newWebSocket(request, object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
                     val startMsg = JSONObject()
@@ -195,41 +329,69 @@ class AudioBridgeManager(
                 override fun onMessage(webSocket: WebSocket, text: String) {
                     val msg = JSONObject(text)
                     when (msg.optString("type")) {
-                        "ready" -> onStatus(channel, "Listening")
+                        "ready" -> postStatus(channel, "Слушает")
                         "audio" -> {
-                            onStatus(channel, "Translating")
-                            val pcm = Base64.decode(msg.optString("data"), Base64.DEFAULT)
-                            audioTrack.write(pcm, 0, pcm.size)
+                            postStatus(channel, "Перевод")
+                            val data = msg.optString("data")
+                            if (data.isNotEmpty()) {
+                                val pcm = Base64.decode(data, Base64.DEFAULT)
+                                playbackQueue.trySend(pcm)
+                            }
                         }
                         "inputTranscript" -> {
                             currentSrc += msg.optString("text")
                         }
                         "outputTranscript" -> {
                             currentOut += msg.optString("text")
-                            onTranscript(TranscriptLine(turnId, channel, currentSrc, currentOut))
+                            postTranscript(TranscriptLine(turnId, channel, currentSrc, currentOut))
+                        }
+                        "interrupted" -> {
+                            while (playbackQueue.tryReceive().isSuccess) {
+                                // drain queued audio
+                            }
+                            try {
+                                audioTrack.pause()
+                                audioTrack.flush()
+                                audioTrack.play()
+                            } catch (_: Exception) {
+                            }
+                            postStatus(channel, "Слушает")
                         }
                         "turnComplete" -> {
                             if (currentOut.isNotBlank() || currentSrc.isNotBlank()) {
-                                onTranscript(TranscriptLine(turnId, channel, currentSrc, currentOut))
+                                postTranscript(TranscriptLine(turnId, channel, currentSrc, currentOut))
                             }
                             currentSrc = ""
                             currentOut = ""
                             turnId = "${channel}_${System.currentTimeMillis()}"
-                            onStatus(channel, "Listening")
+                            postStatus(channel, "Слушает")
                         }
-                        "error" -> onError(msg.optString("message", "Translation error"))
+                        "error" -> {
+                            val errMsg = msg.optString("message", "Ошибка перевода")
+                            stop()
+                            postError(errMsg)
+                        }
                     }
                 }
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                    onError(t.message ?: "WebSocket connection failed")
+                    if (!running) return
+                    val code = response?.code
+                    val raw = t.message.orEmpty()
+                    val friendly = if (code == 302 || code == 401 || code == 403 || raw.contains("Sec-WebSocket-Accept")) {
+                        "Сервер отклонил WebSocket-подключение (требуется публичный URL без входа Google). Укажите публичный адрес в Настройках или используйте Chrome."
+                    } else {
+                        "Ошибка соединения: ${t.localizedMessage ?: "повторите попытку"}"
+                    }
+                    stop()
+                    postError(friendly)
                 }
             })
             assignSocket(ws)
 
-            audioRecord.startRecording()
-            val readBuf = ByteArray(2048)
             try {
+                audioRecord.startRecording()
+                val readBuf = ByteArray(2048)
                 while (isActive && running) {
                     val read = audioRecord.read(readBuf, 0, readBuf.size)
                     if (read > 0) {
@@ -238,29 +400,59 @@ class AudioBridgeManager(
                         ws.send(payload.toString())
                     }
                 }
+            } catch (e: Exception) {
+                if (running) {
+                    postError("Ошибка записи звука: ${e.localizedMessage ?: "проверьте микрофон"}")
+                }
             } finally {
-                audioRecord.stop()
-                audioRecord.release()
-                audioTrack.stop()
-                audioTrack.release()
-                ws.close(1000, "stopped")
+                playbackQueue.close()
+                playbackJob.cancel()
+                try {
+                    if (audioRecord.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                        audioRecord.stop()
+                    }
+                } catch (_: Exception) {
+                }
+                try {
+                    audioRecord.release()
+                } catch (_: Exception) {
+                }
+                try {
+                    audioTrack.stop()
+                } catch (_: Exception) {
+                }
+                try {
+                    audioTrack.release()
+                } catch (_: Exception) {
+                }
+                try {
+                    ws.close(1000, "stopped")
+                } catch (_: Exception) {
+                }
             }
         }
     }
 
     fun stop() {
         running = false
+        preflightJob?.cancel()
         partnerToRuJob?.cancel()
         ruToPartnerJob?.cancel()
         wsPartnerToRu?.close(1000, "stop")
         wsRuToPartner?.close(1000, "stop")
-        @Suppress("DEPRECATION")
-        audioManager.stopBluetoothSco()
-        @Suppress("DEPRECATION")
-        audioManager.isBluetoothScoOn = false
-        audioManager.mode = AudioManager.MODE_NORMAL
-        onStatus("partner_to_ru", "Standby")
-        onStatus("ru_to_partner", "Standby")
+        wsPartnerToRu = null
+        wsRuToPartner = null
+        try {
+            @Suppress("DEPRECATION")
+            audioManager.stopBluetoothSco()
+            @Suppress("DEPRECATION")
+            audioManager.isBluetoothScoOn = false
+            audioManager.mode = AudioManager.MODE_NORMAL
+        } catch (_: Exception) {
+        }
+        postRunning(false)
+        postStatus("partner_to_ru", "Ожидание")
+        postStatus("ru_to_partner", "Ожидание")
     }
 
     fun release() {
