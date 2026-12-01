@@ -31,15 +31,20 @@ import androidx.core.content.ContextCompat
 import org.json.JSONArray
 import org.json.JSONObject
 
-data class LanguageChoice(val code: String, val name: String, val nativeName: String)
+data class LanguageChoice(
+    val code: String,
+    val name: String,
+    val genitiveName: String,
+    val nativeName: String
+)
 
 val PARTNER_LANGUAGES = listOf(
-    LanguageChoice("de", "Немецкий", "Deutsch"),
-    LanguageChoice("sl", "Словенский", "Slovenščina"),
-    LanguageChoice("hu", "Венгерский", "Magyar"),
-    LanguageChoice("cs", "Чешский", "Čeština"),
-    LanguageChoice("sk", "Словацкий", "Slovenčina"),
-    LanguageChoice("en", "Английский", "English")
+    LanguageChoice("de", "Немецкий", "немецкого", "Deutsch"),
+    LanguageChoice("sl", "Словенский", "словенского", "Slovenščina"),
+    LanguageChoice("hu", "Венгерский", "венгерского", "Magyar"),
+    LanguageChoice("cs", "Чешский", "чешского", "Čeština"),
+    LanguageChoice("sk", "Словацкий", "словацкого", "Slovenčina"),
+    LanguageChoice("en", "Английский", "английского", "English")
 )
 
 private const val PREFS_NAME = "bridgetalk_prefs"
@@ -47,6 +52,21 @@ private const val KEY_LANG = "partner_lang"
 private const val KEY_SAVE_HISTORY = "save_history"
 private const val KEY_HISTORY_JSON = "transcript_history"
 private const val KEY_SERVER_URL = "server_url"
+private const val KEY_RU_MIC = "ru_mic"
+private const val KEY_RU_OUTPUT = "ru_output"
+private const val KEY_PARTNER_MIC = "partner_mic"
+private const val KEY_PARTNER_OUTPUT = "partner_output"
+
+private fun micLabel(choice: String): String = when (choice) {
+    "none" -> "Отключён"
+    "headset" -> "Гарнитура"
+    else -> "Смартфон"
+}
+
+private fun speakerLabel(choice: String): String = when (choice) {
+    "headset" -> "Динамик гарнитуры"
+    else -> "Динамик смартфона"
+}
 
 private fun saveHistoryToPrefs(context: Context, list: List<TranscriptLine>) {
     val arr = JSONArray()
@@ -98,6 +118,43 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
+private fun RoutingOptionRow(
+    title: String,
+    options: List<Pair<String, String>>,
+    selectedKey: String,
+    onSelect: (String) -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(title, color = Color(0xFFCBD5E1), fontSize = 12.sp, fontWeight = FontWeight.Medium)
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            options.forEach { (key, label) ->
+                val active = key == selectedKey
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(
+                            if (active) Color(0x332563EB) else Color(0xFF1B222E),
+                            RoundedCornerShape(10.dp)
+                        )
+                        .border(
+                            1.dp,
+                            if (active) Color(0x883B82F6) else Color(0x14FFFFFF),
+                            RoundedCornerShape(10.dp)
+                        )
+                        .clickable { onSelect(key) }
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(label, color = Color.White, fontSize = 13.sp)
+                    if (active) Text("Выбрано", color = Color(0xFF60A5FA), fontSize = 11.sp)
+                }
+            }
+        }
+    }
+}
+
+@Composable
 fun BridgeTalkScreen() {
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }
@@ -105,6 +162,16 @@ fun BridgeTalkScreen() {
     var selectedLang by remember {
         val savedCode = prefs.getString(KEY_LANG, "de")
         mutableStateOf(PARTNER_LANGUAGES.firstOrNull { it.code == savedCode } ?: PARTNER_LANGUAGES.first())
+    }
+    var routingPrefs by remember {
+        mutableStateOf(
+            AudioRoutingPrefs(
+                ruMic = prefs.getString(KEY_RU_MIC, "headset") ?: "headset",
+                ruOutput = prefs.getString(KEY_RU_OUTPUT, "phone") ?: "phone",
+                partnerMic = prefs.getString(KEY_PARTNER_MIC, "phone") ?: "phone",
+                partnerOutput = prefs.getString(KEY_PARTNER_OUTPUT, "headset") ?: "headset"
+            )
+        )
     }
     var saveHistory by remember {
         mutableStateOf(prefs.getBoolean(KEY_SAVE_HISTORY, true))
@@ -114,8 +181,12 @@ fun BridgeTalkScreen() {
     }
     var showSettings by remember { mutableStateOf(false) }
     var isRunning by remember { mutableStateOf(false) }
-    var statusToRu by remember { mutableStateOf("Ожидание") }
-    var statusToPartner by remember { mutableStateOf("Ожидание") }
+    var statusToRu by remember {
+        mutableStateOf(if (routingPrefs.partnerMic == "none") "Отключён" else "Ожидание")
+    }
+    var statusToPartner by remember {
+        mutableStateOf(if (routingPrefs.ruMic == "none") "Отключён" else "Ожидание")
+    }
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var clearedFeedback by remember { mutableStateOf(false) }
 
@@ -148,6 +219,22 @@ fun BridgeTalkScreen() {
         onDispose { bridge.release() }
     }
 
+    fun updateRoutingPrefs(next: AudioRoutingPrefs) {
+        routingPrefs = next
+        prefs.edit()
+            .putString(KEY_RU_MIC, next.ruMic)
+            .putString(KEY_RU_OUTPUT, next.ruOutput)
+            .putString(KEY_PARTNER_MIC, next.partnerMic)
+            .putString(KEY_PARTNER_OUTPUT, next.partnerOutput)
+            .apply()
+        if (isRunning) {
+            bridge.restart(selectedLang.code, serverUrl, next)
+        } else {
+            statusToRu = if (next.partnerMic == "none") "Отключён" else "Ожидание"
+            statusToPartner = if (next.ruMic == "none") "Отключён" else "Ожидание"
+        }
+    }
+
     fun toggleSaveHistory(enabled: Boolean) {
         saveHistory = enabled
         prefs.edit().putBoolean(KEY_SAVE_HISTORY, enabled).apply()
@@ -163,7 +250,7 @@ fun BridgeTalkScreen() {
         ActivityResultContracts.RequestMultiplePermissions()
     ) { granted ->
         if (granted[Manifest.permission.RECORD_AUDIO] == true) {
-            bridge.start(selectedLang.code, serverUrl)
+            bridge.start(selectedLang.code, serverUrl, routingPrefs)
         } else {
             errorMsg = "Для работы переводчика требуется разрешение на микрофон."
         }
@@ -178,7 +265,7 @@ fun BridgeTalkScreen() {
             ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED
         }
         if (missing.isEmpty()) {
-            bridge.start(selectedLang.code, serverUrl)
+            bridge.start(selectedLang.code, serverUrl, routingPrefs)
         } else {
             permissionLauncher.launch(missing.toTypedArray())
         }
@@ -265,9 +352,17 @@ fun BridgeTalkScreen() {
                     .border(1.dp, border, RoundedCornerShape(16.dp))
                     .padding(16.dp)
             ) {
-                Text("В наушники · Русский", color = Color.White, fontWeight = FontWeight.SemiBold)
                 Text(
-                    "Микрофон телефона (${selectedLang.nativeName}) → Наушники · $statusToRu",
+                    "На русский · ${speakerLabel(routingPrefs.partnerOutput)}",
+                    color = Color.White,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    if (routingPrefs.partnerMic == "none") {
+                        "Микрофон отключён · $statusToRu"
+                    } else {
+                        "Микрофон: ${micLabel(routingPrefs.partnerMic)} (${selectedLang.nativeName}) · $statusToRu"
+                    },
                     color = Color(0xFF94A3B8),
                     fontSize = 12.sp
                 )
@@ -280,9 +375,17 @@ fun BridgeTalkScreen() {
                     .border(1.dp, border, RoundedCornerShape(16.dp))
                     .padding(16.dp)
             ) {
-                Text("На динамик · ${selectedLang.name}", color = Color.White, fontWeight = FontWeight.SemiBold)
                 Text(
-                    "Микрофон гарнитуры (Русский) → Динамик телефона · $statusToPartner",
+                    "На ${selectedLang.name.lowercase()} · ${speakerLabel(routingPrefs.ruOutput)}",
+                    color = Color.White,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    if (routingPrefs.ruMic == "none") {
+                        "Микрофон отключён · $statusToPartner"
+                    } else {
+                        "Микрофон: ${micLabel(routingPrefs.ruMic)} (Русский) · $statusToPartner"
+                    },
                     color = Color(0xFF94A3B8),
                     fontSize = 12.sp
                 )
@@ -354,9 +457,9 @@ fun BridgeTalkScreen() {
                             Column {
                                 Text(
                                     if (item.channel == "partner_to_ru") {
-                                        "В наушники (Русский)"
+                                        "На русский (${speakerLabel(routingPrefs.partnerOutput)})"
                                     } else {
-                                        "На динамик (${selectedLang.name})"
+                                        "На ${selectedLang.name.lowercase()} (${speakerLabel(routingPrefs.ruOutput)})"
                                     },
                                     color = Color(0xFF94A3B8),
                                     fontSize = 11.sp
@@ -383,9 +486,80 @@ fun BridgeTalkScreen() {
             title = { Text("Настройки", color = Color.White) },
             text = {
                 Column(
-                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    modifier = Modifier
+                        .heightIn(max = 520.dp)
+                        .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
+                    Text("Язык собеседника (в паре с русским)", color = Color(0xFF94A3B8), fontSize = 12.sp)
+                    PARTNER_LANGUAGES.forEach { lang ->
+                        val active = lang.code == selectedLang.code
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(
+                                    if (active) Color(0x332563EB) else Color(0xFF1B222E),
+                                    RoundedCornerShape(10.dp)
+                                )
+                                .clickable {
+                                    selectedLang = lang
+                                    prefs.edit().putString(KEY_LANG, lang.code).apply()
+                                    bridge.switchPartnerLanguage(lang.code)
+                                }
+                                .padding(12.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text("${lang.name} (${lang.nativeName})", color = Color.White)
+                            if (active) Text("Выбран", color = Color(0xFF60A5FA), fontSize = 12.sp)
+                        }
+                    }
+
+                    HorizontalDivider(color = border)
+
+                    RoutingOptionRow(
+                        title = "1. Выбор микрофона для русского языка",
+                        options = listOf(
+                            "none" to "Нет",
+                            "headset" to "Гарнитура",
+                            "phone" to "Смартфон"
+                        ),
+                        selectedKey = routingPrefs.ruMic,
+                        onSelect = { updateRoutingPrefs(routingPrefs.copy(ruMic = it)) }
+                    )
+
+                    RoutingOptionRow(
+                        title = "2. Выбор динамика для озвучивания перевода с русского языка",
+                        options = listOf(
+                            "headset" to "Динамик гарнитуры",
+                            "phone" to "Динамик смартфона"
+                        ),
+                        selectedKey = routingPrefs.ruOutput,
+                        onSelect = { updateRoutingPrefs(routingPrefs.copy(ruOutput = it)) }
+                    )
+
+                    RoutingOptionRow(
+                        title = "3. Выбор микрофона для ${selectedLang.genitiveName} языка",
+                        options = listOf(
+                            "none" to "Нет",
+                            "headset" to "Микрофон гарнитуры",
+                            "phone" to "Микрофон смартфона"
+                        ),
+                        selectedKey = routingPrefs.partnerMic,
+                        onSelect = { updateRoutingPrefs(routingPrefs.copy(partnerMic = it)) }
+                    )
+
+                    RoutingOptionRow(
+                        title = "4. Выбор динамика для озвучивания перевода с ${selectedLang.genitiveName} на русский",
+                        options = listOf(
+                            "headset" to "Динамик гарнитуры",
+                            "phone" to "Динамик смартфона"
+                        ),
+                        selectedKey = routingPrefs.partnerOutput,
+                        onSelect = { updateRoutingPrefs(routingPrefs.copy(partnerOutput = it)) }
+                    )
+
+                    HorizontalDivider(color = border)
+
                     Text("История разговора", color = Color(0xFF94A3B8), fontSize = 12.sp)
                     Row(
                         modifier = Modifier
@@ -411,32 +585,6 @@ fun BridgeTalkScreen() {
                             if (clearedFeedback) "История очищена" else "Очистить историю (${transcript.size})",
                             color = if (clearedFeedback) Color(0xFF34D399) else if (transcript.isNotEmpty()) Color(0xFFFCA5A5) else Color(0xFF64748B)
                         )
-                    }
-
-                    HorizontalDivider(color = border)
-
-                    Text("Язык собеседника (в паре с русским)", color = Color(0xFF94A3B8), fontSize = 12.sp)
-                    PARTNER_LANGUAGES.forEach { lang ->
-                        val active = lang.code == selectedLang.code
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .background(
-                                    if (active) Color(0x332563EB) else Color(0xFF1B222E),
-                                    RoundedCornerShape(10.dp)
-                                )
-                                .clickable {
-                                    selectedLang = lang
-                                    prefs.edit().putString(KEY_LANG, lang.code).apply()
-                                    bridge.switchPartnerLanguage(lang.code)
-                                    showSettings = false
-                                }
-                                .padding(12.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Text("${lang.name} (${lang.nativeName})", color = Color.White)
-                            if (active) Text("Выбран", color = Color(0xFF60A5FA), fontSize = 12.sp)
-                        }
                     }
 
                     HorizontalDivider(color = border)
@@ -469,7 +617,7 @@ fun BridgeTalkScreen() {
             },
             confirmButton = {
                 TextButton(onClick = { showSettings = false }) {
-                    Text("Закрыть", color = Color(0xFF94A3B8))
+                    Text("Готово", color = Color(0xFF60A5FA), fontWeight = FontWeight.SemiBold)
                 }
             }
         )

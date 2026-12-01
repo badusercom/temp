@@ -14,7 +14,7 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "1.0"
-        buildConfigField("String", "WS_TRANSLATE_URL", "\"wss://ais-dev-bzfmsf66bqlwicpcyvlulk-346632590768.europe-west2.run.app/ws/translate\"")
+        buildConfigField("String", "WS_TRANSLATE_URL", "\"ws://localhost:3000/ws/translate\"")
     }
 
     buildTypes {
