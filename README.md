@@ -5,7 +5,7 @@ Real-time bidirectional voice interpreter with native Android hardware audio pin
 - Bluetooth Headset Mic (Russian) -> Selected language -> Smartphone Built-in Speaker
 
 Pre-configured backend WebSocket URL:
-`ws://localhost:3000/ws/translate`
+`wss://localhost:3000/ws/translate`
 
 ## Build APK in Android Studio
 1. Open the `BridgeTalk-Android` folder in Android Studio (Ladybug or newer).

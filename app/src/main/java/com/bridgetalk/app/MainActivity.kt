@@ -181,12 +181,15 @@ fun BridgeTalkScreen() {
     }
     var showSettings by remember { mutableStateOf(false) }
     var isRunning by remember { mutableStateOf(false) }
+    var activeInputChannel by remember { mutableStateOf("ru_to_partner") }
     var statusToRu by remember {
         mutableStateOf(if (routingPrefs.partnerMic == "none") "Отключён" else "Ожидание")
     }
     var statusToPartner by remember {
         mutableStateOf(if (routingPrefs.ruMic == "none") "Отключён" else "Ожидание")
     }
+    var levelToRu by remember { mutableStateOf(0f) }
+    var levelToPartner by remember { mutableStateOf(0f) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var clearedFeedback by remember { mutableStateOf(false) }
 
@@ -211,7 +214,11 @@ fun BridgeTalkScreen() {
                 saveHistoryToPrefs(context, transcript)
             },
             onError = { err -> errorMsg = err },
-            onRunningChange = { running -> isRunning = running }
+            onRunningChange = { running -> isRunning = running },
+            onActiveInputChange = { activeCh -> activeInputChannel = activeCh },
+            onMicLevel = { ch, rms ->
+                if (ch == "partner_to_ru") levelToRu = rms else levelToPartner = rms
+            }
         )
     }
 
@@ -248,11 +255,21 @@ fun BridgeTalkScreen() {
 
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) { granted ->
-        if (granted[Manifest.permission.RECORD_AUDIO] == true) {
+    ) { _ ->
+        val hasAudio = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        val hasBt = Build.VERSION.SDK_INT < 31 || ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.BLUETOOTH_CONNECT
+        ) == PackageManager.PERMISSION_GRANTED
+        if (hasAudio && hasBt) {
             bridge.start(selectedLang.code, serverUrl, routingPrefs)
-        } else {
+        } else if (!hasAudio) {
             errorMsg = "Для работы переводчика требуется разрешение на микрофон."
+        } else {
+            errorMsg = "Для работы Bluetooth-гарнитуры разрешите доступ к устройствам поблизости."
         }
     }
 
@@ -270,6 +287,10 @@ fun BridgeTalkScreen() {
             permissionLauncher.launch(missing.toTypedArray())
         }
     }
+
+    val hasTwoDistinctMics = routingPrefs.ruMic != "none" &&
+        routingPrefs.partnerMic != "none" &&
+        routingPrefs.ruMic != routingPrefs.partnerMic
 
     val bg = Color(0xFF0B0F17)
     val cardBg = Color(0xFF141922)
@@ -331,7 +352,7 @@ fun BridgeTalkScreen() {
                 .padding(padding)
                 .padding(horizontal = 16.dp)
                 .fillMaxSize(),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             if (errorMsg != null) {
                 Box(
@@ -345,12 +366,22 @@ fun BridgeTalkScreen() {
                 }
             }
 
+            val partnerCardActive = isRunning &&
+                (activeInputChannel == "partner_to_ru" || activeInputChannel == "both")
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(cardBg, RoundedCornerShape(16.dp))
-                    .border(1.dp, border, RoundedCornerShape(16.dp))
-                    .padding(16.dp)
+                    .border(
+                        1.dp,
+                        if (partnerCardActive) Color(0xAA10B981) else border,
+                        RoundedCornerShape(16.dp)
+                    )
+                    .clickable(enabled = isRunning && hasTwoDistinctMics) {
+                        bridge.setActiveInputChannel("partner_to_ru")
+                    }
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Text(
                     "На русский · ${speakerLabel(routingPrefs.partnerOutput)}",
@@ -363,17 +394,40 @@ fun BridgeTalkScreen() {
                     } else {
                         "Микрофон: ${micLabel(routingPrefs.partnerMic)} (${selectedLang.nativeName}) · $statusToRu"
                     },
-                    color = Color(0xFF94A3B8),
+                    color = if (partnerCardActive) Color(0xFF6EE7B7) else Color(0xFF94A3B8),
                     fontSize = 12.sp
                 )
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(4.dp)
+                        .background(Color(0xFF1E293B), RoundedCornerShape(2.dp))
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(levelToRu.coerceIn(0f, 1f))
+                            .height(4.dp)
+                            .background(Color(0xFF10B981), RoundedCornerShape(2.dp))
+                    )
+                }
             }
 
+            val ruCardActive = isRunning &&
+                (activeInputChannel == "ru_to_partner" || activeInputChannel == "both")
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(cardBg, RoundedCornerShape(16.dp))
-                    .border(1.dp, border, RoundedCornerShape(16.dp))
-                    .padding(16.dp)
+                    .border(
+                        1.dp,
+                        if (ruCardActive) Color(0xAA3B82F6) else border,
+                        RoundedCornerShape(16.dp)
+                    )
+                    .clickable(enabled = isRunning && hasTwoDistinctMics) {
+                        bridge.setActiveInputChannel("ru_to_partner")
+                    }
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Text(
                     "На ${selectedLang.name.lowercase()} · ${speakerLabel(routingPrefs.ruOutput)}",
@@ -386,9 +440,64 @@ fun BridgeTalkScreen() {
                     } else {
                         "Микрофон: ${micLabel(routingPrefs.ruMic)} (Русский) · $statusToPartner"
                     },
-                    color = Color(0xFF94A3B8),
+                    color = if (ruCardActive) Color(0xFF93C5FD) else Color(0xFF94A3B8),
                     fontSize = 12.sp
                 )
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(4.dp)
+                        .background(Color(0xFF1E293B), RoundedCornerShape(2.dp))
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(levelToPartner.coerceIn(0f, 1f))
+                            .height(4.dp)
+                            .background(Color(0xFF3B82F6), RoundedCornerShape(2.dp))
+                    )
+                }
+            }
+
+            if (isRunning && hasTwoDistinctMics) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    val ruActive = activeInputChannel == "ru_to_partner"
+                    val partnerActive = activeInputChannel == "partner_to_ru"
+                    Button(
+                        onClick = { bridge.setActiveInputChannel("ru_to_partner") },
+                        modifier = Modifier.weight(1f).height(44.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (ruActive) Color(0xFF2563EB) else Color(0xFF1B222E)
+                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp)
+                    ) {
+                        Text(
+                            "Русский (${micLabel(routingPrefs.ruMic)})",
+                            color = Color.White,
+                            fontSize = 12.sp,
+                            maxLines = 1
+                        )
+                    }
+                    Button(
+                        onClick = { bridge.setActiveInputChannel("partner_to_ru") },
+                        modifier = Modifier.weight(1f).height(44.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (partnerActive) Color(0xFF059669) else Color(0xFF1B222E)
+                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp)
+                    ) {
+                        Text(
+                            "${selectedLang.name} (${micLabel(routingPrefs.partnerMic)})",
+                            color = Color.White,
+                            fontSize = 12.sp,
+                            maxLines = 1
+                        )
+                    }
+                }
             }
 
             Column(
